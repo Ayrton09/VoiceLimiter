@@ -1,5 +1,13 @@
 # Voice Limiter
 
+[![Release](https://img.shields.io/github/v/release/Ayrton09/VoiceLimiter?label=release&color=blue)](https://github.com/Ayrton09/VoiceLimiter/releases/latest)
+![SourceMod](https://img.shields.io/badge/SourceMod-1.11%2B-orange)
+![Game](https://img.shields.io/badge/game-CS%3AS-lightgrey)
+![Dependencies](https://img.shields.io/badge/dependencies-none-brightgreen)
+[![License](https://img.shields.io/badge/license-GPLv3-blue)](LICENSE)
+
+**[Download the latest release](https://github.com/Ayrton09/VoiceLimiter/releases/latest)** · [Installation](#installation) · [ConVars](#convars) · [Commands](#commands) · [Migrating](#migrating-from-the-old-plugins)
+
 SourceMod plugin for voice chat that does two things:
 
 - **Speaker limit:** limits how many players can talk at the same time. When
