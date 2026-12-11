@@ -1,0 +1,17 @@
+"Phrases"
+{
+	"Voice Blocked"
+	{
+		"en"		"Your voice was blocked\nToo many people are talking, wait a moment"
+		"es"		"Tu voz fue bloqueada\nHay demasiada gente hablando, espera un momento"
+		"ru"		"Ваш голос заблокирован\nПодождите пока разгрузится канал, тогда сможете говорить."
+		"tr"		"Sesiniz engellendi \nLütfen konuşmadan önce kanalın sakinleşmesini bekleyin."
+		"pl"		"Twój głos został zablokowany\nPoczekaj aż voice chat się uspokoi, zanim zaczniesz coś mowić."
+	}
+
+	"Voice Flood Kick"
+	{
+		"en"		"Voice data overflow detected"
+		"es"		"Se detectó un exceso de datos de voz"
+	}
+}
