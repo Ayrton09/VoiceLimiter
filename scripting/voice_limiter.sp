@@ -35,7 +35,7 @@
 #undef REQUIRE_PLUGIN
 #include <basecomm>
 
-#define PLUGIN_VERSION "1.0.0"
+#define PLUGIN_VERSION "1.0.1"
 #define LOG_FILE       "logs/voice_limiter.log"
 
 // A speaker with no voice packet for this long no longer counts, even if
@@ -43,11 +43,21 @@
 // OnClientSpeakingEnd about 0.3 s after the last packet.
 #define SPEAKER_TIMEOUT 0.5
 
+// Highest allowed sm_voicelimit_flood_max.
+#define FLOOD_MAX_LIMIT 256
+
+// Size of the per-client queue of recent packet times: one more than the
+// highest limit, so "more than the limit" can always be seen.
+#define PACKET_QUEUE (FLOOD_MAX_LIMIT + 1)
+
+#define PHRASE_BLOCKED   "Voice Blocked"
+#define PHRASE_FLOODKICK "Voice Flood Kick"
+
 enum VoiceState
 {
 	Voice_Idle = 0,  // not speaking: the next packet starts a new speech
 	Voice_Talking,   // speaking and counted against the limit
-	Voice_Ignored,   // speaking while already muted by something else: not counted
+	Voice_Ignored,   // speaking while muted by something else: not counted
 	Voice_Blocked    // muted by this plugin until the timer runs out
 };
 
@@ -78,12 +88,16 @@ VoiceState g_State[MAXPLAYERS + 1];
 float      g_fLastVoice[MAXPLAYERS + 1];
 Handle     g_hUnblock[MAXPLAYERS + 1];
 
-// Flood protection
-float g_fWindowStart[MAXPLAYERS + 1];
-int   g_iPackets[MAXPLAYERS + 1];
-int   g_iPeak[MAXPLAYERS + 1];
+// Voice packets received in the last second, per client. The same count
+// drives flood protection and sm_voicerate, so what an admin sees is exactly
+// what triggers a flood.
+float g_fPacketTime[MAXPLAYERS + 1][PACKET_QUEUE]; // ring queue of packet times
+int   g_iQueueHead[MAXPLAYERS + 1];                // next slot to write
+int   g_iQueueCount[MAXPLAYERS + 1];               // packets in the last second
+int   g_iPeak[MAXPLAYERS + 1];                     // highest count this map / since reset
+
 bool  g_bFlooded[MAXPLAYERS + 1];
-int   g_iFloodUser[MAXPLAYERS + 1]; // userid of the flooder, survives map changes
+int   g_iFloodUser[MAXPLAYERS + 1]; // userid of the flooder: survives map changes, cleared on disconnect
 
 public Plugin myinfo =
 {
@@ -97,11 +111,13 @@ public Plugin myinfo =
 public void OnPluginStart()
 {
 	LoadTranslations("voice_limiter.phrases");
+	if (!TranslationPhraseExists(PHRASE_BLOCKED) || !TranslationPhraseExists(PHRASE_FLOODKICK))
+		LogError("translations/voice_limiter.phrases.txt is missing or incomplete: using built-in English messages.");
 
-	g_cvMax          = CreateConVar("sm_voicelimit_max", "7", "How many players can talk at the same time.", _, true, 1.0);
+	g_cvMax         = CreateConVar("sm_voicelimit_max", "7", "How many players can talk at the same time.", _, true, 1.0);
 	g_cvBlockTime    = CreateConVar("sm_voicelimit_blocktime", "1.0", "Seconds a blocked player stays muted.", _, true, 0.1, true, 60.0);
-	g_cvAdmFlag      = CreateConVar("sm_voicelimit_adminflag", "", "Admin flag(s) never blocked by the speaker limit (e.g. \"b\"). Empty = nobody is immune. Can be overridden with \"sm_voicelimit_immunity\". Flood protection applies to everyone.");
-	g_cvFloodMax     = CreateConVar("sm_voicelimit_flood_max", "92", "Voice packets per second that count as a flood. 0 = flood protection off. Use sm_voicerate to see real values.", _, true, 0.0);
+	g_cvAdmFlag      = CreateConVar("sm_voicelimit_adminflag", "", "Admin flag(s) never blocked by the speaker limit (e.g. \"b\"). Empty = nobody is immune, unless the \"sm_voicelimit_immunity\" override is set. Flood protection applies to everyone.");
+	g_cvFloodMax     = CreateConVar("sm_voicelimit_flood_max", "92", "Voice packets in any one second that count as a flood (max 256). 0 = flood protection off. Use sm_voicerate to see real values.", _, true, 0.0, true, float(FLOOD_MAX_LIMIT));
 	g_cvFloodAction  = CreateConVar("sm_voicelimit_flood_action", "1", "What to do with a flooder: 0 = mute until they leave, 1 = kick, 2 = ban.", _, true, 0.0, true, 2.0);
 	g_cvFloodBanTime = CreateConVar("sm_voicelimit_flood_bantime", "0", "Ban length in minutes when sm_voicelimit_flood_action is 2. 0 = permanent.", _, true, 0.0);
 	CreateConVar("sm_voicelimit_version", PLUGIN_VERSION, "Voice Limiter version", FCVAR_NOTIFY | FCVAR_DONTRECORD);
@@ -114,6 +130,9 @@ public void OnPluginStart()
 	g_cvFloodBanTime.AddChangeHook(OnCVarChange);
 
 	RegAdminCmd("sm_voicerate", Cmd_VoiceRate, ADMFLAG_GENERIC, "Shows voice packets per second for each player. \"sm_voicerate reset\" clears the peaks.");
+
+	// Fires only when a player really leaves, not on map changes.
+	HookEvent("player_disconnect", Event_PlayerDisconnect);
 
 	AutoExecConfig(true, "voice_limiter");
 	GetCVars();
@@ -176,6 +195,18 @@ public void OnClientDisconnect(int client)
 	g_bFlooded[client] = false;
 }
 
+public void Event_PlayerDisconnect(Event event, const char[] name, bool dontBroadcast)
+{
+	// The flooder really left: forget them, so the mark can never carry over
+	// to anyone else in that slot.
+	int userid = event.GetInt("userid");
+	for (int i = 1; i <= MaxClients; i++)
+	{
+		if (g_iFloodUser[i] == userid)
+			g_iFloodUser[i] = 0;
+	}
+}
+
 void ResetClient(int client)
 {
 	// A map change can catch a client mid-block: lift our mute so it does
@@ -187,8 +218,8 @@ void ResetClient(int client)
 	g_fLastVoice[client] = 0.0;
 	delete g_hUnblock[client];
 
-	g_fWindowStart[client] = 0.0;
-	g_iPackets[client] = 0;
+	g_iQueueHead[client] = 0;
+	g_iQueueCount[client] = 0;
 	g_iPeak[client] = 0;
 }
 
@@ -219,18 +250,10 @@ public void OnClientSpeaking(int client)
 		return;
 	}
 
-	// Packets per second, in one-second windows per client.
-	if (now - g_fWindowStart[client] >= 1.0)
+	int rate = RecordPacket(client, now);
+	if (g_iFloodMax > 0 && rate > g_iFloodMax)
 	{
-		g_fWindowStart[client] = now;
-		g_iPackets[client] = 0;
-	}
-	if (++g_iPackets[client] > g_iPeak[client])
-		g_iPeak[client] = g_iPackets[client];
-
-	if (g_iFloodMax > 0 && g_iPackets[client] > g_iFloodMax)
-	{
-		PunishFlood(client);
+		PunishFlood(client, rate);
 		return;
 	}
 
@@ -248,12 +271,27 @@ public void OnClientSpeaking(int client)
 
 	g_fLastVoice[client] = now;
 
-	if (g_State[client] != Voice_Idle)
-		return; // already checked at the start of this speech
-
-	if (GetClientListeningFlags(client) & VOICE_MUTED)
+	// Follow mutes and unmutes made by admins or other plugins mid-speech.
+	bool muted = (GetClientListeningFlags(client) & VOICE_MUTED) != 0;
+	switch (g_State[client])
 	{
-		g_State[client] = Voice_Ignored; // muted by an admin or another plugin
+		case Voice_Talking:
+		{
+			if (muted)
+				g_State[client] = Voice_Ignored; // muted mid-speech: free the slot
+			return;
+		}
+		case Voice_Ignored:
+		{
+			if (muted)
+				return;
+			g_State[client] = Voice_Idle; // unmuted mid-speech: check the limit now
+		}
+	}
+
+	if (muted)
+	{
+		g_State[client] = Voice_Ignored;
 		return;
 	}
 
@@ -276,6 +314,16 @@ void AddMute(int client)
 		SetClientListeningFlags(client, flags | VOICE_MUTED);
 }
 
+// Translated message for the client, or the English fallback when the
+// translation file is missing, so a bad install cannot break a block or a kick.
+void GetMessage(int client, const char[] phrase, const char[] fallback, char[] buffer, int maxlength)
+{
+	if (TranslationPhraseExists(phrase))
+		FormatEx(buffer, maxlength, "%T", phrase, client);
+	else
+		strcopy(buffer, maxlength, fallback);
+}
+
 /* ---------------------------------------------------------------------------
  * Speaker limit
  * ------------------------------------------------------------------------- */
@@ -293,17 +341,36 @@ int CountSpeakers(float now)
 
 bool IsImmune(int client)
 {
-	return g_iAdmFlag != 0 && CheckCommandAccess(client, "sm_voicelimit_immunity", g_iAdmFlag, true);
+	// With no admin flag, only a configured override grants immunity.
+	// (Passing 0 flags to CheckCommandAccess would grant it to everyone.)
+	int overrideFlags;
+	if (g_iAdmFlag == 0 && !GetCommandOverride("sm_voicelimit_immunity", Override_Command, overrideFlags))
+		return false;
+
+	// When the override exists, CheckCommandAccess uses its flags instead.
+	return CheckCommandAccess(client, "sm_voicelimit_immunity", g_iAdmFlag != 0 ? g_iAdmFlag : ADMFLAG_ROOT, true);
 }
 
 void Block(int client)
 {
-	g_State[client] = Voice_Blocked;
-	AddMute(client);
-	PrintHintText(client, "%t", "Voice Blocked");
-
+	// Timer first: without it the mute would never be lifted, so do not
+	// block at all if it cannot be created. Nothing after this point can
+	// leave the client muted.
 	delete g_hUnblock[client];
 	g_hUnblock[client] = CreateTimer(g_fBlockTime, Timer_Unblock, GetClientUserId(client));
+	if (g_hUnblock[client] == null)
+	{
+		LogError("Could not create the unblock timer: %N was not blocked.", client);
+		g_State[client] = Voice_Talking;
+		return;
+	}
+
+	g_State[client] = Voice_Blocked;
+	AddMute(client);
+
+	char message[192];
+	GetMessage(client, PHRASE_BLOCKED, "Your voice was blocked\nToo many people are talking, wait a moment", message, sizeof(message));
+	PrintHintText(client, "%s", message);
 }
 
 void Unblock(int client)
@@ -335,9 +402,41 @@ public Action Timer_Unblock(Handle timer, int userid)
  * Flood protection
  * ------------------------------------------------------------------------- */
 
+// Drops packets older than one second from the client's queue and returns
+// how many are left: the client's voice packets in the last second.
+int PacketsInLastSecond(int client, float now)
+{
+	while (g_iQueueCount[client] > 0)
+	{
+		int oldest = (g_iQueueHead[client] - g_iQueueCount[client] + PACKET_QUEUE) % PACKET_QUEUE;
+		if (now - g_fPacketTime[client][oldest] < 1.0)
+			break;
+		g_iQueueCount[client]--;
+	}
+	return g_iQueueCount[client];
+}
+
+// Records a voice packet and returns the packets in the last second,
+// this one included. When the queue is full the oldest entry is overwritten,
+// so the count stays above any allowed limit.
+int RecordPacket(int client, float now)
+{
+	PacketsInLastSecond(client, now);
+
+	g_fPacketTime[client][g_iQueueHead[client]] = now;
+	g_iQueueHead[client] = (g_iQueueHead[client] + 1) % PACKET_QUEUE;
+	if (g_iQueueCount[client] < PACKET_QUEUE)
+		g_iQueueCount[client]++;
+
+	int rate = g_iQueueCount[client];
+	if (rate > g_iPeak[client])
+		g_iPeak[client] = rate;
+	return rate;
+}
+
 // Runs once per flooder: every later packet returns early in OnClientSpeaking,
 // so a flood cannot turn into a flood of log writes or kicks.
-void PunishFlood(int client)
+void PunishFlood(int client, int rate)
 {
 	g_bFlooded[client] = true;
 	g_iFloodUser[client] = GetClientUserId(client);
@@ -347,40 +446,56 @@ void PunishFlood(int client)
 	delete g_hUnblock[client];
 	AddMute(client);
 
-	char auth[64], ip[32];
+	char name[MAX_NAME_LENGTH], auth[64], ip[32], reason[128];
+	GetClientName(client, name, sizeof(name));
 	bool validated = GetClientAuthId(client, AuthId_Steam2, auth, sizeof(auth));
 	if (!validated && !GetClientAuthId(client, AuthId_Steam2, auth, sizeof(auth), false))
 		strcopy(auth, sizeof(auth), "unknown");
 	GetClientIP(client, ip, sizeof(ip));
+	GetMessage(client, PHRASE_FLOODKICK, "Voice data overflow detected", reason, sizeof(reason));
 
 	int action = g_iFloodAction;
 	// A ban needs a validated SteamID; without one, kick instead.
 	if (action == Flood_Ban && (!validated || IsFakeClient(client)))
 		action = Flood_Kick;
 
-	static const char actionName[][] = { "muted", "kicked", "banned" };
-	char path[PLATFORM_MAX_PATH];
-	BuildPath(Path_SM, path, sizeof(path), LOG_FILE);
-	LogToFileEx(path, "\"%N\" (%s%s, IP: %s) was %s for voice data flood: %d packets in under a second (limit %d)",
-		client, auth, validated ? "" : " not validated", ip, actionName[action],
-		g_iPackets[client], g_iFloodMax);
-
-	char reason[128];
-	FormatEx(reason, sizeof(reason), "%T", "Voice Flood Kick", client);
-
+	char result[48];
 	switch (action)
 	{
+		case Flood_Mute:
+		{
+			strcopy(result, sizeof(result), "muted");
+		}
 		case Flood_Kick:
 		{
 			if (!IsClientInKickQueue(client))
 				KickClient(client, "%s", reason);
+			strcopy(result, sizeof(result), "kicked");
 		}
 		case Flood_Ban:
 		{
-			BanClient(client, g_iFloodBanTime, BANFLAG_AUTO, "Voice data flood", reason, "sm_voicelimit");
+			if (BanClient(client, g_iFloodBanTime, BANFLAG_AUTO, "Voice data flood", reason, "sm_voicelimit"))
+			{
+				strcopy(result, sizeof(result), "banned");
+			}
+			else
+			{
+				if (!IsClientInKickQueue(client))
+					KickClient(client, "%s", reason);
+				strcopy(result, sizeof(result), "kicked (the ban failed)");
+			}
 		}
 	}
+
+	char path[PLATFORM_MAX_PATH];
+	BuildPath(Path_SM, path, sizeof(path), LOG_FILE);
+	LogToFileEx(path, "\"%s\" (%s%s, IP: %s) was %s for voice data flood: %d packets in one second (limit %d)",
+		name, auth, validated ? "" : " not validated", ip, result, rate, g_iFloodMax);
 }
+
+/* ---------------------------------------------------------------------------
+ * sm_voicerate
+ * ------------------------------------------------------------------------- */
 
 public Action Cmd_VoiceRate(int client, int args)
 {
@@ -390,6 +505,7 @@ public Action Cmd_VoiceRate(int client, int args)
 
 	if (StrEqual(arg, "reset", false))
 	{
+		// Only the peaks: the live count is also what flood protection uses.
 		for (int i = 1; i <= MaxClients; i++)
 			g_iPeak[i] = 0;
 		ReplyToCommand(client, "[Voice Limiter] Peaks cleared.");
@@ -403,15 +519,18 @@ public Action Cmd_VoiceRate(int client, int args)
 	int shown = 0;
 	for (int i = 1; i <= MaxClients; i++)
 	{
-		if (!IsClientInGame(i) || (g_iPeak[i] == 0 && !g_bFlooded[i]))
+		if (!IsClientInGame(i))
 			continue;
 
-		int current = (now - g_fWindowStart[i] < 1.0) ? g_iPackets[i] : 0;
+		int current = PacketsInLastSecond(i, now);
+		if (current == 0 && g_iPeak[i] == 0 && !g_bFlooded[i])
+			continue;
+
 		ReplyToCommand(client, "  %N: now %d, peak %d%s", i, current, g_iPeak[i], g_bFlooded[i] ? " [FLOOD]" : "");
 		shown++;
 	}
 
 	if (shown == 0)
-		ReplyToCommand(client, "  Nobody has used voice chat since connecting.");
+		ReplyToCommand(client, "  Nobody has used voice chat since the map started or the last reset.");
 	return Plugin_Handled;
 }

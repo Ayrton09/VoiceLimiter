@@ -47,19 +47,27 @@ The config file `cfg/sourcemod/voice_limiter.cfg` is created on first load.
 |---|---|---|
 | `sm_voicelimit_max` | `7` | How many players can talk at the same time. |
 | `sm_voicelimit_blocktime` | `1.0` | Seconds a blocked player stays muted (0.1 - 60). |
-| `sm_voicelimit_adminflag` | empty | Admin flag(s) never blocked by the speaker limit, e.g. `b`. Empty = nobody is immune. |
-| `sm_voicelimit_flood_max` | `92` | Voice packets per second that count as a flood. `0` = flood protection off. |
+| `sm_voicelimit_adminflag` | empty | Admin flag(s) never blocked by the speaker limit, e.g. `b`. Empty = nobody is immune, unless the override below is set. |
+| `sm_voicelimit_flood_max` | `92` | More voice packets than this in any one second counts as a flood (max `256`). `0` = flood protection off. |
 | `sm_voicelimit_flood_action` | `1` | `0` = mute until they leave, `1` = kick, `2` = ban. |
 | `sm_voicelimit_flood_bantime` | `0` | Ban length in minutes for action `2`. `0` = permanent. |
 
-Immunity to the speaker limit can also be set with the admin override
-`sm_voicelimit_immunity`. Flood protection applies to everyone, admins
-included.
+Immunity to the speaker limit can also be given with the admin override
+`sm_voicelimit_immunity`:
+
+- With `sm_voicelimit_adminflag` set, the override changes which flag is
+  needed, and works in `admin_overrides.cfg` and in group overrides.
+- With `sm_voicelimit_adminflag` empty, only a global override in
+  `admin_overrides.cfg` grants immunity, e.g. `"sm_voicelimit_immunity" "b"`.
+
+Flood protection applies to everyone, admins included.
 
 ## Commands
 
-- `sm_voicerate` (admin flag `b`): shows each player's voice packets per
-  second, now and the peak since they connected. `sm_voicerate reset` clears
+- `sm_voicerate` (admin flag `b`): shows each player's voice packets in the
+  last second ("now") and the highest value since they joined the current map
+  ("peak"). It is the same count flood protection uses: a player is punished
+  when "now" goes above `sm_voicelimit_flood_max`. `sm_voicerate reset` clears
   the peaks.
 
 Use it to pick `sm_voicelimit_flood_max`: have people talk normally, look at
@@ -73,20 +81,31 @@ Speaker limit:
 
 - The limit is checked when a player **starts** talking. Players already
   talking are never cut off; the one who would go over the limit is blocked.
-- Players already muted by an admin or another plugin do not count.
+- Players muted by an admin or another plugin do not count, even if they are
+  muted while talking. If they are unmuted while talking, the limit is checked
+  again at that moment.
 - Only the mute bit of the listening flags is changed, so `VOICE_TEAM`,
   `VOICE_LISTENALL` and similar flags set by other plugins are kept.
 - If something unmutes a blocked player early (basecomm does on spawn, death
   and `sv_alltalk` changes), the block is put back while it lasts.
+- If the translation file is missing, built-in English messages are used and
+  an error is logged; blocks and kicks keep working.
+- `VOICE_MUTED` is a single bit shared by every plugin. If a plugin other than
+  basecomm mutes a player during their block (1 second by default), the end of
+  the block removes that mute too.
 
 Flood protection:
 
+- Packets are counted over the last second (a sliding window), so a flood
+  cannot slip through by splitting its packets across two seconds.
 - Each flooder is punished and logged **once**. Later packets from them are
   ignored, so a flood cannot become a flood of log writes or kicks.
 - Log file: `addons/sourcemod/logs/voice_limiter.log`.
-- A ban needs a validated SteamID; without one the player is kicked instead.
+- A ban needs a validated SteamID; without one, or if the ban fails, the
+  player is kicked instead. The log shows what actually happened.
 - With action `0`, the mute lasts until the player leaves, map changes
-  included, and comes back if something else removes it.
+  included, and comes back if something else removes it. It is forgotten when
+  the player disconnects.
 
 ## Migrating from the old plugins
 
